@@ -9,11 +9,13 @@ const directions = {expense: '支出', income: '收入', transfer: '转账'};
 const statuses = {actual: '真实', virtual: '虚拟', excluded: '排除'};
 const reimbursement = {none: '无需报销', eligible: '可报销', pending: '待报销', reimbursed: '已报销'};
 const periods = {day: '日', week: '周', month: '月', year: '年', custom: '自定义'};
+const homePeriods = {year: '年', month: '月', week: '周', custom: '自定义'};
 const modeNames = {amortized: '分摊视角', cash: '现金流视角'};
 const format = new Intl.NumberFormat('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
 let token = '', configured = false, idleMs = 1800000, idleTimer, toastTimer, sessionGeneration = 0;
 let data, page = 'overview', catalogTab = 'accounts', report, pending, preview, selected = new Map(), pageNumber = 0;
 let loadSequence = 0, categoryDrill = '', trendStack = false;
+let balanceAccount = '';
 const filters = {view: 'month', mode: 'amortized', anchor: '', start: '', end: ''};
 
 export function esc(value) {
@@ -202,6 +204,7 @@ async function bootstrap() {
 
 function switchPage(next) {
   page = next;
+  if (page === 'overview' && filters.view === 'day') filters.view = 'week';
   selected.clear();
   pageNumber = 0;
   categoryDrill = '';
@@ -227,7 +230,7 @@ async function load() {
     pending = history;
   } else if (page !== 'catalog') {
     const list = page === 'transactions';
-    const query = new URLSearchParams(Object.entries({...filters, charts: page === 'overview' ? '1' : '',
+    const query = new URLSearchParams(Object.entries({...filters, charts: page === 'overview' ? 'adaptive' : '',
       transactions: list ? '1' : '0', limit: list ? '40' : '', offset: list ? String(pageNumber * 40) : ''}).filter(([, value]) => value));
     const result = await api(`/overview?${query}`);
     if (generation !== loadSequence) return;
@@ -251,7 +254,7 @@ const segmented = (name, choices, active) => `<div class="segmented" role="group
 function filterBar() {
   const f = filters;
   const expanded = ['account_id','category_id','division','direction','status','min_amount','max_amount','merchant','keyword'].some(key => f[key]);
-  return `<div class="filterbar">${segmented('view', periods, f.view)}${f.view === 'custom' ? '' : `${action('previous-date','‹','icon-button')}${action('next-date','›','icon-button')}`}
+  return `<div class="filterbar">${segmented('view', page === 'overview' ? homePeriods : periods, f.view)}${f.view === 'custom' ? '' : `${action('previous-date','‹','icon-button')}${action('next-date','›','icon-button')}`}
     <span class="date-range">${esc(report.range.join(' 至 '))}</span><i class="grow"></i>${segmented('mode', modeNames, f.mode)}</div>
     ${f.view === 'custom' ? `<form class="range-box" id="range-form">${text('start','开始日期',f.start,'date','required')}${text('end','结束日期',f.end,'date','required')}<button class="secondary" type="submit">应用日期</button></form>` : ''}
     <details class="filters" ${expanded ? 'open' : ''}><summary>筛选交易${expanded ? ' · 已应用' : ''}</summary>
@@ -268,11 +271,18 @@ function stats() {
     ${stat('自付净额',money(report.self_paid),'扣除退款与报销')}${stat('月度预算包剩余',report.budgets.some(budget => budget.period === 'month') ? money(sum) : '—')}</div>`;
 }
 
+function homeStats() {
+  const total = data.accounts.reduce((sum, row) => sum + (!balanceAccount || row.id === balanceAccount ? row.balance : 0), 0);
+  return `<div class="stats" style="grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr))">
+    ${stat('总收入', money(report.income), '', 'highlight')}${stat('总支出', money(report.expense), `${modeNames[filters.mode]}净额`)}
+    ${stat(balanceAccount ? '账户余额' : '总余额', money(total), select('balance_account','余额账户',accountOptions(),balanceAccount,'全部账户'))}</div>`;
+}
+
 function render() {
   if (!data) return;
   if (page === 'overview') {
-    content.innerHTML = heading('账本总览','查看收支、消费结构和预算进度。',action('new-transaction','＋ 记一笔','primary large')) + filterBar() + stats() + charts({report, data, categoryDrill, trendStack, budgetCard, panel, filters});
-    drawLines(content, report, data, filters);
+    content.innerHTML = heading('账本总览','',action('new-transaction','＋ 记一笔','primary large')) + homeStats() + filterBar() + charts({report, data, categoryDrill, trendStack, budgetCard, panel, balanceAccount});
+    drawLines(content, report, balanceAccount);
   } else if (page === 'transactions') renderTransactions();
   else if (page === 'imports') renderImports();
   else if (page === 'budgets') renderBudgets();
@@ -528,7 +538,7 @@ function renderImports() {
   }).join('');
   const review = pending.pending.map(item => {
     const row = item.payload;
-    return `<div class="info-row"><div><b class="wrap">${esc(row.merchant || row.note || directions[row.direction])}</b><p class="muted small">${esc(localAt(row.occurred_at))} · ${money(row.amount)} · ${esc(account(row.account_id))}</p></div><button data-action="review" data-id="${item.id}" class="secondary">人工确认</button></div>`;
+    return `<div class="info-row"><div><b class="wrap">${esc(row.merchant || row.note || directions[row.direction])}</b><p class="muted small">${esc(localAt(row.occurred_at))} · ${money(row.amount)} · ${esc(account(row.account_id))}</p></div><button data-action="review" data-id="${item.id}" class="secondary">对比确认</button></div>`;
   }).join('');
   content.innerHTML = heading('导入账单','上传微信支付、支付宝、京东白条 CSV，也可手动映射其他 CSV 或 Excel。') +
     `<div class="grid-two">${panel('上传文件', `<form id="upload-form" class="form-body"><label class="file-label">账单文件<input type="file" name="file" required accept=".csv,.tsv,.xlsx"></label>
@@ -590,13 +600,34 @@ function mappingForm(file, settings, meta) {
 function reviewPending(item) {
   const row = item.payload;
   const options = item.candidates.map(candidate => ({value:candidate.id,label:`${localAt(candidate.occurred_at)} · ${candidate.merchant || candidate.note || '流水'} · ${money(candidate.amount)} · ${account(candidate.account_id)}`}));
-  modal('确认疑似重复', `<p class="notice wrap">第 ${row.source_line} 行 · ${esc(row.merchant || row.note || '待导入记录')} · ${money(row.amount)} · ${esc(localAt(row.occurred_at))}</p>
-    ${row.source_rows?.length ? sourceDetails(row.source_rows) : ''}
-    ${select('decision','判断',mapOptions({same:'同一笔，使用已有记录',distinct:'两笔，新增此记录'}),'','请选择')}
-    ${select('transaction_id','已有记录',options,'','请选择')}`, values => saveAndRefresh(`/import/pending/${item.id}`,'POST',values,'已完成确认'), {submit:'提交判断',bind(form) {
-      form.elements.decision.required = true;
-      const update = () => { form.elements.transaction_id.closest('label').hidden = form.elements.decision.value !== 'same'; };
-      form.elements.decision.addEventListener('change',update); update();
+  const platforms = {manual:'手工录入', wechat:'微信支付', alipay:'支付宝', jd:'京东白条'};
+  const choose = (key, label, enabled = true) => `<label><span><input type="radio" name="keep" value="${key}" required ${enabled ? '' : 'disabled'}> ${label}</span></label>`;
+  const comparisonRow = (record, choice) => `<tr><td>${choice}</td><td>${esc(localAt(record.occurred_at))}</td>
+    <td class="wrap">${esc(record.merchant || record.note || '—')}${record.merchant && record.note ? `<em>${esc(record.note)}</em>` : ''}</td>
+    <td class="money">${money(record.amount)}</td><td>${esc(record.status === 'excluded' ? '不计收支' : directions[record.direction] || '—')}</td>
+    <td>${esc(account(record.account_id))}<em>${esc(platforms[record.platform] || record.platform)}</em></td>
+    <td>${categoryLabel(record.category_id)}<em>${divisionBadge(record.division)}</em></td></tr>`;
+  const comparison = candidate => `${candidate ? comparisonRow(candidate, choose('ledger', '保留账本记录')) : ''}
+    ${comparisonRow(row, candidate ? choose('imported', '保留导入记录', Boolean(pending.can_keep_imported)) : choose('both', '导入这条'))}`;
+  let candidate = item.candidates[0];
+  modal('对比疑似重复流水', `<p class="muted">${candidate ? '同一笔交易请选择要保留的记录，两笔不同交易请选择「保留两条」。' : '疑似重复的账本记录已不存在，可以直接导入这条流水。'}</p>
+    ${options.length > 1 ? select('transaction_id','切换要对比的账本记录',options,candidate.id) : ''}
+    ${candidate ? `<p class="muted">${row.review_basis === 'same_source_values' ? '原始交易时间、金额和收支方向一致，两条流水的单号来自不同平台。' : '这笔由旧规则标记。当前规则要求原始交易时间精确到秒、金额和收支方向一致。'}</p>` : ''}
+    <div class="table-scroll"><table class="table"><thead><tr><th>记录</th><th>交易时间</th><th>商户 / 备注</th><th>金额</th><th>收支</th><th>账户 / 来源</th><th>分类 / 划分</th></tr></thead>
+    <tbody>${comparison(candidate)}</tbody></table></div>
+    ${candidate ? choose('both', '保留两条') : ''}
+    ${candidate && !pending.can_keep_imported ? '<p class="muted">重启知余服务后可以保留导入记录。</p>' : ''}
+    ${row.source_rows?.length ? sourceDetails(row.source_rows) : ''}`, values => {
+      const keep = values.keep;
+      const body = keep === 'both' ? {decision:'distinct'} : {decision:'same', keep, transaction_id:candidate.id,
+        candidate_revision:candidate.modified_seq};
+      return saveAndRefresh(`/import/pending/${item.id}`,'POST',body,'已完成确认');
+    }, {submit:'确认保留',wide:true,bind(form) {
+      form.elements.transaction_id?.addEventListener('change', event => {
+        candidate = item.candidates.find(record => record.id === event.target.value);
+        $('tbody', form).innerHTML = comparison(candidate);
+        for (const input of $$('input[name="keep"]', form)) input.checked = false;
+      });
     }});
 }
 
@@ -724,7 +755,7 @@ content.addEventListener('submit', async event => {
     } else if (form.id === 'range-form') {
       const values = fields(form);
       if (values.start > values.end) throw new Error('结束日期须晚于或等于开始日期');
-      Object.assign(filters, values);
+      Object.assign(filters, values, {anchor: values.end});
       await reloadFiltered();
     } else if (form.id === 'upload-form') {
       if (!(data.schema_version >= 4)) return;
@@ -739,7 +770,11 @@ content.addEventListener('submit', async event => {
 
 content.addEventListener('change', event => {
   const input = event.target;
-  if (input.id === 'select-page') {
+  if (input.name === 'balance_account') {
+    balanceAccount = input.value;
+    render();
+    $('[name="balance_account"]', content)?.focus();
+  } else if (input.id === 'select-page') {
     for (const row of $$('[data-select-id]', content)) {
       if (input.checked) selected.set(row.dataset.selectId, report.transactions.find(item => item.id === row.dataset.selectId));
       else selected.delete(row.dataset.selectId);
@@ -757,6 +792,7 @@ const actions = {
   'new-transaction': () => transactionForm(), 'new-virtual': () => transactionForm(null,true),
   'manage-divisions': () => { catalogTab = 'divisions'; switchPage('catalog'); },
   'new-budget': () => budgetForm(), 'edit-budget': id => budgetForm(data.budgets.find(item => item.id === id)),
+  'all-budgets': () => switchPage('budgets'),
   'transaction-detail': id => transactionDetail(report.transactions.find(row => row.id === id)),
   batch: () => batchForm(), 'batch-division': () => batchForm('division'), merge: () => batchForm('merge'),
   'table-previous': () => {pageNumber--; return load();}, 'table-next': () => {pageNumber++; return load();},
@@ -816,7 +852,7 @@ content.addEventListener('click', async event => {
   } catch (error) { toast(error.message, true); }
 });
 
-window.addEventListener('resize', () => { if (page === 'overview' && report && data) drawLines(content,report,data,filters); });
+window.addEventListener('resize', () => { if (page === 'overview' && report && data) drawLines(content,report,balanceAccount); });
 
 try {
   const status = await api('/status');

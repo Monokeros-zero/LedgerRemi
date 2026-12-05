@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 import zipfile
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ from openpyxl import Workbook, load_workbook
 
 from remi.__main__ import default_data_dir
 from remi.domain import SCHEMA_VERSION, UNASSIGNED_DIVISION, add_months, parse_time, today
-from remi.ledger import connect, migrate_catalog_icons
+from remi.ledger import connect, migrate, migrate_catalog_icons, rule_catalog
 from remi.vault import EXPORT_MAGIC, derive, seal, unseal
 from remi.web import create_app
 
@@ -30,6 +31,57 @@ class LaunchTests(unittest.TestCase):
             current.mkdir()
             (current / 'ledger.nm').touch()
             self.assertEqual(default_data_dir(), current)
+
+
+    def test_serves_local_flutter_build_with_isolated_assets(self):
+        with tempfile.TemporaryDirectory() as directory, patch('remi.web.FLUTTER_WEB', Path(directory)):
+            root = Path(directory)
+            app = create_app()
+            self.addCleanup(app.extensions['vault'].close)
+            client = app.test_client()
+
+            with client.get('/') as fallback:
+                self.assertIn(b'/static/app.js', fallback.data)
+                self.assertIn("base-uri 'none'", fallback.headers['Content-Security-Policy'])
+
+            (root / 'index.html').write_text('<base href="/ui/"><script src="flutter_bootstrap.js"></script>')
+            (root / 'flutter_bootstrap.js').write_text('/* flutter */')
+            self.assertEqual(client.get('/ui/flutter_bootstrap.js').status_code, 404)
+            (root / '.remi-ready').touch()
+            with client.get('/') as flutter:
+                self.assertEqual(flutter.status_code, 200)
+                self.assertIn(b'<base href="/ui/">', flutter.data)
+                policy = flutter.headers['Content-Security-Policy']
+                self.assertIn("script-src 'self' 'wasm-unsafe-eval'", policy)
+                self.assertIn("base-uri 'self'", policy)
+            with client.get('/ui/flutter_bootstrap.js') as asset:
+                self.assertEqual(asset.data, b'/* flutter */')
+            self.assertEqual(client.get('/ui/.remi-ready').status_code, 404)
+            self.assertEqual(client.get('/ui/../../requirements.txt').status_code, 404)
+            self.assertEqual(client.get('/api/status').get_json()['configured'], False)
+
+    def test_v5_account_mappings_join_existing_merchant_rules(self):
+        db = connect()
+        self.addCleanup(db.close)
+        source = Path(__file__).parents[1] / 'remi'
+        db.executescript((source / 'schema.sql').read_text(encoding='utf-8'))
+        db.execute("INSERT INTO owner VALUES(1,'旧账本')")
+        db.execute("INSERT INTO ledger VALUES(1,1,'legacy-device')")
+        migrate_catalog_icons(db)
+        for migration in ('003_independent_divisions.sql', '004_import_sources.sql', '005_account_import_mappings.sql'):
+            db.executescript((source / 'migrations' / migration).read_text(encoding='utf-8'))
+        db.execute('PRAGMA user_version = 5')
+        db.execute("INSERT INTO accounts(id,name,type,opening,import_mappings) VALUES('legacy','微信','第三方支付',0,?)",
+                   (json.dumps([{'original_category': '商户消费', 'division': '提升'}]),))
+        db.execute("INSERT INTO rules(id,pattern,mode,priority,division) VALUES('old-rule','咖啡','contains',9,'基本')")
+
+        self.assertTrue(migrate(db))
+        self.assertFalse(migrate(db))
+        merchant, imported = rule_catalog(db)
+        self.assertEqual((merchant['id'], merchant['account_id'], merchant['division']), ('old-rule', None, '基本'))
+        self.assertEqual((imported['account_id'], imported['import_conditions'], imported['division']),
+                         ('legacy', {'original_category': '商户消费'}, '提升'))
+        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
 
 
 class WebTests(unittest.TestCase):
@@ -127,6 +179,38 @@ class WebTests(unittest.TestCase):
         self.assertEqual(next_report['transactions'][0]['recurrence_parent'],planned)
         self.assertEqual(next_report['budgets'][0]['reserved'],1501)
 
+    def test_overview_trend_uses_the_selected_range_and_granularity_thresholds(self):
+        start = date(2024, 1, 15)
+        for days, grain in [(59, 'day'), (60, 'month'), (999, 'month'), (1000, 'year')]:
+            end = start + timedelta(days=days - 1)
+            report = self.overview(view='custom', start=start.isoformat(), end=end.isoformat(), charts='adaptive')
+            points = report['series']
+            self.assertEqual(report['trend_grain'], grain)
+            self.assertEqual((points[0]['start'], points[-1]['end']), (start.isoformat(), end.isoformat()))
+            self.assertEqual(report['heat'], [])
+            if grain == 'day':
+                self.assertEqual(len(points), 59)
+            elif grain == 'month':
+                self.assertEqual(points[0]['end'], '2024-01-31')
+            else:
+                self.assertEqual([point['label'] for point in points], ['2024', '2025', '2026'])
+        for view, grain, count in [('week', 'day', 7), ('month', 'day', 31), ('year', 'month', 12)]:
+            report = self.overview('2025-01-08', view=view, charts='adaptive')
+            self.assertEqual((report['trend_grain'], len(report['series'])), (grain, count))
+            self.assertEqual([report['series'][0]['start'], report['series'][-1]['end']], report['range'])
+
+    def test_overview_balance_uses_all_cash_events_while_expense_respects_account_filter(self):
+        self.add_transaction(direction='income', amount='100', occurred_at='2025-01-05')
+        self.add_transaction(direction='transfer', amount='20', occurred_at='2025-01-06', destination_id='account-1')
+        expense = self.add_transaction(amount='15', account_id='account-1', occurred_at='2025-01-08')
+        self.call('POST', f'/transactions/{expense}/refund', {'amount': '5', 'occurred_at': '2025-01-10'})
+        report = self.overview('2025-01-08', view='week', account_id='account-1', charts='adaptive', mode='cash')
+        self.assertEqual(report['range'], ['2025-01-06', '2025-01-12'])
+        self.assertEqual(sum(point['amount'] for point in report['series']), report['expense'])
+        self.assertEqual([point['amount'] for point in report['series']], [0, 0, 1500, 0, -500, 0, 0])
+        self.assertEqual([point['balance_total'] for point in report['series']], [10000, 10000, 8500, 8500, 9000, 9000, 9000])
+        self.assertEqual((report['series'][-1]['balances']['account-0'], report['series'][-1]['balances']['account-1']), (8000, 1000))
+
     def preview(self, name, contents, settings=None):
         response = self.client.post('/api/import/preview', headers=self.headers, data={
             'file':(io.BytesIO(contents),name),'settings':json.dumps(settings or {}),
@@ -135,7 +219,10 @@ class WebTests(unittest.TestCase):
         return response.get_json()
 
     def test_platform_imports_and_review(self):
-        self.add_transaction(amount='30',merchant='同一商户',occurred_at='2025-01-01T10:30:01')
+        original = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额,交易单号\n'
+                    '2025-01-01 10:30:00,餐饮美食,同一商户,支出,30,ali-1\n').encode()
+        meta = self.preview('alipay.csv', original)
+        self.call('POST', '/import/commit', {'preview_id': meta['preview_id']})
         wx = ('微信支付账单\n' + '\n'*15 + '交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\n'
               '2025-01-01 10:30:00,商户消费,同一商户,套餐,支出,¥30,零钱,支付成功,wx-1\t,,\n'
               '2025-01-15 10:30:00,商户消费,连锁店,套餐,支出,¥20,零钱,支付成功,wx-2\t,,').encode('utf-8-sig')
@@ -166,6 +253,244 @@ class WebTests(unittest.TestCase):
         self.assertEqual(result['expense'],27000)
         self.assertTrue(any(row['status']=='excluded' for row in result['transactions']))
         self.assertEqual(self.preview('jd.csv',jd)['counts']['duplicate'],2)
+
+    def test_preview_bulk_classification_is_applied_to_selected_rows_only(self):
+        content = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额\n' + '\n'.join(
+            f'2025-01-{day:02} 12:00:00,餐饮美食,食堂,支出,{day}' for day in range(1, 28)
+        )).encode('utf-8-sig')
+        meta = self.preview('alipay.csv', content)
+        token = meta['preview_id']
+        path = f'/import/preview/{token}'
+        first = self.call('GET', path)
+        self.assertEqual((first['page'], first['pages'], first['total']), (1, 2, 27))
+        row = first['items'][0]['record']
+        self.assertEqual((row['original_category'], row['original_direction'], row['category_id'], row['division']),
+                         ('餐饮美食', '支出', 'category-expense-0', '基本'))
+        second = self.call('GET', path, query_string={'page': 2})
+        self.assertEqual(len(second['items']), 2)
+        line = second['items'][-1]['record']['source_line']
+        data = {'lines': [row['source_line'], line], 'category_id': 'category-expense-1', 'division': None, 'page': 2}
+        self.call('POST', path + '/classification', {**data, 'lines': [row['source_line'], 200]}, status=400)
+        self.call('POST', path + '/classification', {**data, 'category_id': 'category-income-0'}, status=400)
+        self.assertEqual(self.call('GET', path)['items'][0]['record'], row)
+        updated = self.call('POST', path + '/classification', data)['items'][-1]['record']
+        self.assertEqual((updated['category_id'], updated['division'], updated['original_category']),
+                         ('category-expense-1', None, '餐饮美食'))
+        self.assertEqual(self.overview()['transactions'], [])
+        self.call('POST','/import/commit', {'preview_id': token})
+        records = {item['source_line']: item for item in self.overview()['transactions']}
+        self.assertEqual((records[row['source_line']]['category_id'], records[row['source_line']]['division']),
+                         ('category-expense-1', None))
+        self.assertEqual(records[row['source_line'] + 1]['category_id'], 'category-expense-0')
+        self.assertEqual(records[line]['category_id'], 'category-expense-1')
+        repeat = self.preview('alipay.csv', content)
+        self.call('POST', f"/import/preview/{repeat['preview_id']}/classification", data, status=400)
+
+    def test_import_mappings_are_account_specific_and_keep_source_identity(self):
+        content = ('交易日期,分类,收支类型,原始划分,金额\n'
+                   '2025-01-18 17:00:00,餐饮美食,支出,随餐,39.90\n').encode('utf-8-sig')
+        settings = {
+            'platform': '导入测试',
+            'mapping': {'occurred_at': 0, 'category': 1, 'direction': 2, 'source_division': 3, 'amount': 4},
+            'account_id': 'account-0',
+        }
+        initial = self.preview('example.csv', content, settings)
+        self.call('POST', '/import/commit', {'preview_id': initial['preview_id']})
+        current = {'rules': [
+            {'original_division': '随餐', 'division': '提升'},
+            {'original_direction': '支出', 'direction': 'income'},
+            {'original_category': '餐饮美食', 'original_division': '随餐', 'category_id': 'category-income-2', 'division': None},
+        ]}
+        self.call('PUT', '/import/mappings/account-0', current)
+        self.call('PUT', '/import/mappings/account-1', {'rules': [
+            {'original_category': '餐饮美食', 'category_id': 'category-expense-1', 'division': '溢价'},
+        ]})
+        self.call('PUT', '/import/mappings/account-0', {'rules': [
+            {'original_direction': '支出', 'direction': 'income', 'category_id': 'category-expense-0'},
+        ]}, status=400)
+        mapped = self.preview('example.csv', content, settings)
+        row = mapped['samples'][0]['record']
+        self.assertEqual((row['direction'], row['original_direction'], row['category_id'], row['division']),
+                         ('income', '支出', 'category-income-2', None))
+        self.assertEqual(mapped['counts']['duplicate'], 1)
+        self.call('POST', '/import/commit', {'preview_id': mapped['preview_id']})
+        transaction = self.overview()['transactions'][0]
+        self.assertEqual((transaction['direction'], transaction['category_id']), ('expense', 'category-expense-0'))
+        alternate = self.preview('example.csv', content, {**settings, 'account_id': 'account-1'})
+        row = alternate['samples'][0]['record']
+        self.assertEqual((row['direction'], row['category_id'], row['division']), ('expense', 'category-expense-1', '溢价'))
+        fresh = self.preview('example.csv', content.replace(b'39.90', b'50.00'), settings)
+        self.call('POST', '/import/commit', {'preview_id': fresh['preview_id']})
+        income = next(row for row in self.overview()['transactions'] if row['direction'] == 'income')
+        self.assertEqual((income['account_id'], income['category_id'], income['division']), ('account-0', 'category-income-2', None))
+
+    def test_duplicate_review_can_keep_imported_or_both_records(self):
+        old_bill = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额,交易单号\n'
+                    '2025-01-04 10:00:00,餐饮美食,原始商户,支出,30,ali-1\n'
+                    '2025-01-15 10:30:00,餐饮美食,旧记录,支出,20,ali-2\n').encode()
+        new_bill = ('微信支付账单\n交易时间,交易类型,交易对方,收/支,金额,交易单号\n'
+                    '2025-01-04 10:00:00,商户消费,账单商户,支出,30,wx-1\n'
+                    '2025-01-15 10:30:00,商户消费,新记录,支出,20,wx-2\n').encode()
+        for file, content in [('alipay.csv', old_bill), ('wechat.csv', new_bill)]:
+            meta = self.preview(file, content)
+            self.call('POST', '/import/commit', {'preview_id': meta['preview_id']})
+        first, second = self.call('GET', '/import/history')['pending']
+        candidate, = first['candidates']
+        self.assertEqual((candidate['merchant'], candidate['account_id'], candidate['category_id']),
+                         ('原始商户', 'account-2', 'category-expense-0'))
+        self.assertEqual(candidate['direction'], 'expense')
+        record_id = candidate['id']
+        path = f"/import/pending/{first['id']}"
+        decision = {'decision': 'same', 'keep': 'imported', 'transaction_id': record_id,
+                    'candidate_revision': candidate['modified_seq']}
+        self.call('POST', f'/transactions/{record_id}/refund', {'amount': '5', 'occurred_at': '2025-01-05'})
+        self.call('POST', '/transactions/batch', {'ids': [record_id], 'division': '溢价'})
+        self.call('POST', path, decision, status=400)
+        current = self.call('GET', '/import/history')['pending'][0]['candidates'][0]
+        self.assertEqual(current['division'], '溢价')
+        decision['candidate_revision'] = current['modified_seq']
+        self.assertEqual(self.call('POST', path, decision)['id'], record_id)
+        self.call('POST', f"/import/pending/{second['id']}", {'decision': 'distinct'})
+        self.assertEqual(self.call('GET', '/import/history')['pending'], [])
+        transactions = self.overview()['transactions']
+        self.assertEqual(len(transactions), 3)
+        saved = next(item for item in transactions if item['id'] == record_id)
+        self.assertEqual((saved['merchant'], saved['account_id'], saved['amount'], saved['refund_total']),
+                         ('账单商户', 'account-1', 3000, 500))
+        sources = self.call('GET', f'/transactions/{record_id}/sources')['sources']
+        self.assertEqual({source['platform'] for source in sources}, {'alipay', 'wechat'})
+        self.assertEqual(self.preview('alipay.csv', old_bill)['counts']['duplicate'], 2)
+        self.assertEqual(self.preview('wechat.csv', new_bill)['counts']['duplicate'], 2)
+
+    def test_unnumbered_bill_uses_original_second_amount_and_direction_after_edits(self):
+        original = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额\n'
+                    '2025-01-04 12:20:06,餐饮美食,原商户,支出,24.00\n').encode()
+        meta = self.preview('alipay.csv', original)
+        self.call('POST', '/import/commit', {'preview_id': meta['preview_id']})
+        record_id = self.overview()['transactions'][0]['id']
+        self.call('PUT', f'/transactions/{record_id}', {
+            'direction': 'income', 'amount': '99', 'occurred_at': '2025-01-05T18:00:00',
+            'merchant': '编辑后的商户', 'account_id': 'account-0', 'category_id': 'category-income-0',
+        })
+        with self.app.extensions['vault'].lock:
+            db = self.app.extensions['vault'].db
+            db.execute('DROP TABLE import_identities')
+            db.execute('PRAGMA user_version = 6')
+            self.assertTrue(migrate(db))
+
+        second = ('微信支付账单\n交易时间,交易类型,交易对方,收/支,金额\n'
+                  '2025-01-04 12:20:06,商户消费,另一商户,支出,24.00\n'
+                  '2025-01-04 12:20:06,商户消费,同一秒不同金额,支出,23.99\n'
+                  '2025-01-04 12:20:05,商户消费,不同秒,支出,24.00\n'
+                  '2025-01-04 12:20:06,商户消费,不同方向,收入,24.00\n'
+                  '2025-01-04 12:17:25,商户消费,拼多多,支出,23.78\n'
+                  '2025-01-04 12:20:05,商户消费,批内重复不同商户,支出,24.00\n').encode()
+        meta = self.preview('wechat.csv', second)
+        self.assertEqual([row['result'] for row in meta['samples']], ['duplicate', 'new', 'new', 'new', 'new', 'duplicate'])
+        report = self.call('POST', '/import/commit', {'preview_id': meta['preview_id']})
+        self.assertEqual((report['new'], report['duplicate'], report['pending']), (4, 2, 0))
+        saved = next(row for row in self.overview()['transactions'] if row['id'] == record_id)
+        self.assertEqual((saved['merchant'], saved['direction'], saved['amount'], saved['account_id']),
+                         ('编辑后的商户', 'income', 9900, 'account-0'))
+        sources = self.call('GET', f'/transactions/{record_id}/sources')['sources']
+        self.assertEqual({source['platform'] for source in sources}, {'alipay', 'wechat'})
+        self.assertEqual(self.preview('alipay.csv', original)['counts']['duplicate'], 1)
+
+        numbered = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额,交易单号\n'
+                    '2025-01-04 12:20:06,餐饮美食,新商户名,支出,24.00,ali-1\n'
+                    '2025-01-04 12:20:06,餐饮美食,原商户,支出,24.00,ali-2\n').encode()
+        meta = self.preview('alipay.csv', numbered)
+        self.assertEqual([row['result'] for row in meta['samples']], ['duplicate', 'new'])
+        report = self.call('POST', '/import/commit', {'preview_id': meta['preview_id']})
+        self.assertEqual((report['duplicate'], report['new']), (1, 1))
+        self.assertEqual(self.preview('alipay.csv', numbered)['counts']['duplicate'], 2)
+
+    def test_preview_saves_one_scoped_rule_and_can_commit_without_reupload(self):
+        content = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额\n'
+                   '2025-01-01 12:00:00,餐饮美食,公司食堂,支出,10\n'
+                   '2025-01-02 12:00:00,餐饮美食,其他店,支出,20\n'
+                   '2025-01-03 12:00:00,餐饮美食,食堂,收入,30\n' + '\n'.join(
+                       f'2025-01-{day:02} 12:00:00,餐饮美食,食堂,支出,{day}' for day in range(4, 29)
+                   )).encode('utf-8-sig')
+        meta = self.preview('alipay.csv', content)
+        path = f"/import/preview/{meta['preview_id']}"
+        first = self.call('GET', path)
+        line = first['items'][0]['record']['source_line']
+        data = {'line': line, 'match_fields': ['original_direction'], 'account_specific': True,
+                'pattern': '食堂', 'mode': 'contains',
+                'category_id': 'category-expense-1', 'division': None, 'apply_all': True}
+        self.call('POST', path + '/mapping', {**data, 'category_id': 'category-income-0'}, status=400)
+        self.assertEqual(self.call('GET', '/catalog/rules')['rules'], [])
+        result = self.call('POST', path + '/mapping', data)
+        self.assertEqual(result['updated'], 26)
+        saved, = result['rules']
+        self.assertEqual((saved['account_id'], saved['pattern'], saved['mode']), ('account-2', '食堂', 'contains'))
+        first = result['preview']['items']
+        self.assertEqual(first[0]['record']['category_id'], 'category-expense-1')
+        self.assertIsNone(first[0]['record']['division'])
+        self.assertEqual(first[1]['record']['category_id'], 'category-expense-0')
+        self.assertEqual(first[2]['record']['direction'], 'income')
+        self.assertEqual(self.call('GET', path, query_string={'page': 2})['items'][-1]['record']['category_id'],
+                         'category-expense-1')
+        result = self.call('POST', path + '/mapping', {**data, 'category_id': 'category-expense-2'})
+        self.assertEqual([item['id'] for item in result['rules']], [saved['id']])
+        self.assertEqual(result['rules'][0]['category_id'], 'category-expense-2')
+        report = self.call('POST', '/import/commit', {'preview_id': meta['preview_id']})
+        self.assertEqual(report['new'], 28)
+        next_import = self.preview('alipay.csv', content)
+        self.assertEqual(next_import['counts']['duplicate'], 28)
+        self.assertEqual(next_import['samples'][0]['record']['category_id'], 'category-expense-2')
+        other_account = self.preview('alipay.csv', content, {'account_id': 'account-1'})
+        self.assertEqual(other_account['samples'][0]['record']['category_id'], 'category-expense-0')
+
+    def test_preview_saves_global_rules_with_regex_or_without_merchant_condition(self):
+        content = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额\n'
+                   '2025-01-01 12:00:00,餐饮美食,咖啡A店,支出,10\n'
+                   '2025-01-02 12:00:00,餐饮美食,奶茶店,支出,20\n'
+                   '2025-01-03 12:00:00,餐饮美食,咖啡B店,支出,30\n'
+                   '2025-01-04 12:00:00,餐饮美食,,支出,40\n').encode('utf-8-sig')
+        meta = self.preview('alipay.csv', content)
+        self.assertTrue(meta['can_configure_preview_mapping'])
+        path = f"/import/preview/{meta['preview_id']}/mapping"
+        first, second, *_ = (item['record'] for item in meta['samples'])
+        data = {'line': first['source_line'], 'category_id': 'category-expense-1', 'mode': 'regex', 'apply_all': True}
+        for invalid in ('[', '^奶茶'):
+            self.call('POST', path, {**data, 'pattern': invalid}, status=400)
+        self.assertEqual(self.call('GET', '/catalog/rules')['rules'], [])
+
+        result = self.call('POST', path, {**data, 'pattern': '^咖啡[AB]店$'})
+        saved, = result['rules']
+        self.assertEqual((saved['account_id'], saved['mode'], result['updated']), (None, 'regex', 2))
+
+        result = self.call('POST', path, {**data, 'line': second['source_line'],
+                                          'pattern': '  ', 'account_specific': False, 'category_id': 'category-expense-2'})
+        blank, = [rule for rule in result['rules'] if not rule['pattern']]
+        self.assertIsNone(blank['account_id'])
+        self.assertEqual(result['updated'], 2)
+        other = self.preview('alipay.csv', content, {'account_id': 'account-1'})
+        expected = ['category-expense-1', 'category-expense-2', 'category-expense-1', 'category-expense-2']
+        self.assertEqual([item['record']['category_id'] for item in other['samples']], expected)
+
+    def test_merchant_rule_can_be_global_or_scoped_to_account(self):
+        base = {'pattern': '咖啡', 'mode': 'contains', 'category_id': 'category-expense-1'}
+        global_id = self.call('POST', '/catalog/rules', base)['id']
+        scoped_id = self.call('POST', '/catalog/rules', {
+            **base, 'category_id': 'category-expense-2', 'account_id': 'account-1',
+        })['id']
+        for account, expected in [('account-1', 'category-expense-2'), ('account-2', 'category-expense-1')]:
+            defaults = self.call('GET', '/defaults', query_string={'account_id': account, 'merchant': '咖啡豆'})
+            self.assertEqual(defaults['category_id'], expected)
+            self.call('POST', '/transactions', {
+                'occurred_at': '2025-01-05', 'amount': '12', 'direction': 'expense',
+                'account_id': account, 'merchant': '咖啡豆',
+            }, status=201)
+        source = ('微信支付账单\n交易时间,交易类型,交易对方,收/支,金额\n'
+                  '2025-01-13 14:00:00,商户消费,咖啡豆,支出,10\n').encode()
+        self.assertEqual(self.preview('wx.csv', source)['samples'][0]['record']['category_id'], 'category-expense-2')
+        deleted = self.call('DELETE', f'/catalog/rules/{scoped_id}')
+        self.assertEqual([item['id'] for item in deleted['rules']], [global_id])
+        self.call('POST', '/rules/replay', {})
+        self.assertTrue(all(row['category_id'] == 'category-expense-1' for row in self.overview()['transactions']))
 
     def test_custom_excel_and_replay(self):
         self.call('POST','/catalog/rules',{'pattern':'咖啡','mode':'contains','division':'溢价','priority':9})
@@ -231,7 +556,11 @@ class WebTests(unittest.TestCase):
             workbook.close()
 
     def test_builtin_mapping_and_enrichment_of_pending_duplicate(self):
-        receipt = self.add_transaction(amount='35.00',merchant='测试商户')
+        original = ('支付宝账单\n交易时间,交易分类,交易对方,收支方向,金额,交易单号\n'
+                    '2025-01-12 10:30:00,餐饮美食,测试商户,支出,35,ali-1\n').encode()
+        meta = self.preview('alipay.csv', original)
+        self.call('POST', '/import/commit', {'preview_id': meta['preview_id']})
+        receipt = self.overview()['transactions'][0]['id']
         sample = ('交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注,附加字段\n'
                   '2025/01/12 10:30,商户消费,测试商户,耳机保护套,支出,¥35,平台余额,支付成功,tx-1,,备注文案,附加内容').encode('utf-8-sig')
         mapped = self.preview('微信支付账单.csv',sample,{'custom':True})
@@ -249,8 +578,9 @@ class WebTests(unittest.TestCase):
         pending = self.call('GET','/import/history')['pending'][0]
         self.call('POST',f"/import/pending/{pending['id']}",{'decision':'same','transaction_id':receipt})
         sources = self.call('GET',f'/transactions/{receipt}/sources')['sources']
-        self.assertEqual([source['unmatched_info'][0]['value'] for source in sources],['附加内容','更多附加'])
-        labels = {field for cell in sources[0]['mapped_fields'] for field in cell['fields']}
+        wechat_sources = [source for source in sources if source['platform'] == 'wechat']
+        self.assertEqual([source['unmatched_info'][0]['value'] for source in wechat_sources],['附加内容','更多附加'])
+        labels = {field for cell in wechat_sources[0]['mapped_fields'] for field in cell['fields']}
         self.assertTrue({'transaction_type','description','payment_method','state'}.issubset(labels))
 
     def test_reimport_enriches_an_older_transaction_without_changing_its_ledger_fields(self):

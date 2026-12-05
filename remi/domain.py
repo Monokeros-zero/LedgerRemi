@@ -11,11 +11,11 @@ from decimal import Decimal, InvalidOperation
 
 TZ = timezone(timedelta(hours=8))
 ACCOUNT_TYPES = ('现金', '储蓄卡', '信用支付', '第三方支付', '投资')
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 7
 UNASSIGNED_DIVISION = '__unassigned__'
 TABLES = ('accounts', 'categories', 'rules', 'budgets', 'import_batches', 'transactions',
           'refunds', 'amortizations', 'fingerprint_aliases', 'import_templates', 'import_pending', 'rule_runs', 'settings',
-          'divisions', 'transaction_sources')
+          'divisions', 'transaction_sources', 'import_identities')
 ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 _id_lock = threading.Lock()
 _previous_id = 0

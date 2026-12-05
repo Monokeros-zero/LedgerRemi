@@ -1,52 +1,53 @@
 # 知余（Remi）
 
-知余（Remi）是本机运行的个人记账 Web 应用。安装依赖后可离线使用，数据保存在 SQLite 内存库中，并以加密文件落盘。
+知余是本地个人记账应用。Flutter 提供浏览器界面，Python 服务负责交易、导入、预算和统计。账本使用 SQLite 内存库运行，以加密文件落盘。
 
-## 在 Windows 上启动
+## 构建并启动
 
-在项目目录使用 Python 3.12 或更新版本。可以直接调用虚拟环境中的 Python，无需修改 PowerShell 执行策略。
+macOS 上，双击项目根目录的 `启动知余.command` 即可启动知余并打开浏览器。服务已运行时，同一个入口会让你选择「打开页面」或「重启服务」。首次使用前需安装下方的 Python 依赖。重启后需重新解锁账本。
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m remi --open
+安装 Python 3.12 以上版本和 Flutter 3.50 以上稳定版。在项目根目录运行以下命令。首次构建会下载 Flutter 依赖和字体，之后可使用本地构建产物离线启动。依赖和字体已缓存时，可运行 `python scripts/build_web.py --offline` 重新构建。
+
+```sh
+python -m pip install -r requirements.txt
+python scripts/build_web.py
+python -m remi --open
 ```
 
-默认访问 [http://127.0.0.1:8737/](http://127.0.0.1:8737/)。第一次访问时创建账号和账本口令。用 `Ctrl+C` 停止服务。可用 `--port` 更换端口，例如 `--port 9425`。
+在 Windows 上也可以使用 `py -3.12` 运行上述命令。默认访问 [http://127.0.0.1:8737/](http://127.0.0.1:8737/)。第一次访问时创建账号和账本口令。用 `Ctrl+C` 停止服务，可用 `--port` 更换端口。服务会从 `flutter_app/build/web/` 加载 Flutter 界面。尚未构建时，服务仍可打开旧版 Web 界面。
 
-新账本默认保存在 `%LOCALAPPDATA%\Remi`（Windows）或 `~/Remi`（macOS、Linux）。如果新目录还没有账本，程序会继续读取旧版 `NoteMoney` 数据目录中的已有账本。`--data-dir` 可指定独立目录，例如使用 `--data-dir .dev-data` 验证导入，避免影响日常账本。
-
-本次开发环境已将 Flask 安装到项目的 `.deps` 目录。如果本机终端还没有 `py` 命令，可以从 Codex 工作区运行已验证的 Python 环境。
-
-```powershell
-$env:PYTHONPATH = Join-Path (Get-Location) '.deps'
-$remiPython = Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
-& $remiPython -m remi --open
-```
+新账本默认保存在 Windows 的 `%LOCALAPPDATA%\Remi` 或 macOS、Linux 的 `~/Remi`。已有账本可以使用原账号和口令解锁。如果 Remi 目录为空，服务会继续读取旧版 NoteMoney 目录中的账本。使用 `--data-dir .dev-data` 可以指定独立账本目录。
 
 ## 使用
 
 - **交易**可手工录入支出、收入、转账和计划支出，支持批量编辑、余额校准、退款及报销回款关联。
-- **导入账单**支持微信支付、支付宝和京东白条 CSV。通用导入支持 CSV、TSV，以及 `.xlsx` 工作簿的第一个工作表。先预览再写入，疑似重复会进入人工确认队列。可先选择最近一年的账单验证规则。
-- **列映射**会展示前五条原始数据。导入后可在交易详情展开来源文件查看原始字段及「未匹配信息」。对已存在的流水，可以重新导入原账单补存来源信息。
-- **总览与预算包**支持自然日、周、月、年及自定义区间。分摊视角将退款冲减原交易，现金流视角按退款到账日期冲减。提前处置时，从处置当月开始的未摊余额计入处置日。
-- **账本设置 → 划分**可新增划分或调整其名称、颜色和排序。也可以从交易页点「管理划分」直接进入。分类可选择图标并提供录入时的划分建议。在交易页选中多笔支出，即可用「调整划分」一起修改或清空划分。
-- **备份与偏好**支持导出加密包、明文流水和恢复每日快照。每天首次解锁时生成加密快照，保留最近 14 份。恢复快照前会把当前账本另存为 `before-restore.nm`。
+- **导入账单**支持微信支付、支付宝和京东白条 CSV。通用导入支持 CSV、TSV，以及 `.xlsx` 工作簿的第一个工作表。先预览再写入，疑似重复会进入人工确认队列。
+- **列映射**展示前五条原始数据。导入后可在交易详情展开来源文件查看原始字段和「未匹配信息」。重新导入原账单可为已有流水补存来源信息。
+- **确认导入账单**分页展示原始分类、匹配分类、划分和收支类型。可以跨页勾选本次流水，按收支方向批量改匹配分类，并为支出调整或清空划分。
+- **疑似重复**在「对比确认」中逐列对照账本记录和待导入记录。同一笔可选保留账本记录或保留导入记录，两笔不同交易可选「保留两条」。
+- **无单号去重**按原始账单的秒级时间、金额和收支方向精确匹配。编辑账本流水不会修改已保存的账单匹配依据。
+- **匹配规则**可从「导入账单」和「账本设置」进入。在导入预览中点击原始分类即可保存规则，默认不区分账户，也可勾选仅限当前入账账户。商户条件支持包含和正则，留空时不限商户。可同时更新本次符合条件的流水。
+- **总览与预算包**支持自然日、周、月、年和自定义区间。分摊视角将退款冲减原交易，现金流视角按退款到账日期冲减。提前处置时，从处置当月开始的未摊余额计入处置日。
+- **账本设置 → 划分**可新增划分或调整名称、颜色和排序。分类可选择图标并提供录入时的划分建议。在交易页选中多笔支出，可用「调整划分」一起修改或清空划分。
+- **备份与偏好**支持导出加密包、明文流水和恢复每日快照。每天首次解锁时生成加密快照，保留最近 14 份。恢复前会把当前账本另存为 `before-restore.nm`。
 
-### 局域网使用
+### 局域网访问
 
-默认只绑定本机回环地址。如需从局域网浏览器访问，请指定实际网卡 IP，并使用客户端已信任且包含该 IP 的 TLS 证书。
+默认绑定本机回环地址。通过局域网浏览器访问时，请指定实际网卡 IP，使用客户端已信任且包含该 IP 的 TLS 证书。
 
-```powershell
-.\.venv\Scripts\python.exe -m remi --host 192.168.1.20 --cert .\cert.pem --key .\key.pem
+```sh
+python -m remi --host 192.168.1.20 --cert cert.pem --key key.pem
 ```
 
-用浏览器打开命令行显示的 HTTPS 地址。Windows 防火墙应仅对所需的专用网络放行。
+用浏览器打开命令行显示的 HTTPS 地址。
 
 ## 验证
 
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```sh
+python -m unittest discover -s tests -v
+cd flutter_app
+flutter analyze
+flutter test --platform chrome
 ```
 
-API 测试使用 Flask 测试客户端和 SQLite 内存库，文件持久化测试使用临时目录。当前三平台账单测试使用依据规格构造的样本。共享交易与统计用例在 `tests/fixtures/ledger-v1.json`，可供后续 Android 端验证。
+API 测试通过 Flask 测试客户端运行。文件持久化测试使用临时目录。跨端交易与统计用例位于 `tests/fixtures/ledger-v1.json`。

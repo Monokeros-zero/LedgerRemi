@@ -1,0 +1,5 @@
+body { margin: 0; background: #f6f4ee; color: #173b30; font-family: system-ui, sans-serif; }
+#startup { display: grid; place-items: center; height: 100dvh; }
+@media (prefers-color-scheme: dark) {
+  body { background: #13201c; color: #dcece0; }
+}

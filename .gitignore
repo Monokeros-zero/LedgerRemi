@@ -1,9 +1,18 @@
 .deps/
 .venv/
 .dev-data/
+.remi-run/
 __pycache__/
 *.py[cod]
 test_file/白条账单_20241114134124825_208.csv
 test_file/微信支付账单(20240901-20241114)——【解压密码可在微信支付公众号查看】.csv
 test_file/支付宝账单_record_20241114_115346.csv
 AGENTS.md
+
+# Flutter build and dependencies
+flutter_app/.dart_tool/
+flutter_app/.fonts/
+flutter_app/build/
+flutter_app/.flutter-plugins-dependencies
+.flutter-sdk/
+/flutter_macos_*-stable.zip

@@ -7,7 +7,9 @@ import sqlite3
 import zipfile
 from collections import defaultdict
 from datetime import timedelta
-from flask import Flask, Request, Response, jsonify, request, send_file
+from pathlib import Path
+
+from flask import Flask, Request, Response, jsonify, request, send_file, send_from_directory
 from openpyxl import Workbook
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
@@ -67,6 +69,9 @@ def download(binary, name, mime):
     return send_file(io.BytesIO(binary), mimetype=mime, as_attachment=True, download_name=name)
 
 
+FLUTTER_WEB = Path(__file__).resolve().parents[1] / 'flutter_app' / 'build' / 'web'
+
+
 def create_app(directory=None, idle_seconds=1800, hosts=None):
     app = Flask(__name__, static_folder='static', static_url_path='/static')
     app.request_class = MemoryUploadRequest
@@ -88,8 +93,13 @@ def create_app(directory=None, idle_seconds=1800, hosts=None):
         response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
-        response.headers['Content-Security-Policy'] = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                                                       "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        flutter = request.endpoint in ('flutter_asset', 'index') and flutter_ready()
+        script = "'self' 'wasm-unsafe-eval'" if flutter else "'self'"
+        base = "'self'" if flutter else "'none'"
+        response.headers['Content-Security-Policy'] = (
+            f"default-src 'self'; script-src {script}; style-src 'self' 'unsafe-inline'; "
+            f"img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri {base}"
+        )
         return response
 
     @app.errorhandler(Invalid)
@@ -133,9 +143,20 @@ def create_app(directory=None, idle_seconds=1800, hosts=None):
             return wrapped
         return decorate
 
+    def flutter_ready():
+        return all((FLUTTER_WEB / name).is_file() for name in ('index.html', 'flutter_bootstrap.js', '.remi-ready'))
+
     @app.get('/')
     def index():
+        if flutter_ready():
+            return send_from_directory(FLUTTER_WEB, 'index.html')
         return app.send_static_file('index.html')
+
+    @app.get('/ui/<path:filename>')
+    def flutter_asset(filename):
+        if not flutter_ready() or any(part.startswith('.') for part in filename.split('/')):
+            return Response(status=404)
+        return send_from_directory(FLUTTER_WEB, filename)
 
     @app.get('/api/status')
     def status():
@@ -172,8 +193,9 @@ def create_app(directory=None, idle_seconds=1800, hosts=None):
     def bootstrap(db):
         ledger.roll_recurrences(db)
         balances = analysis.balances_at(db, midnight(today() + timedelta(days=1)))
-        accounts = [{**row, 'balance': balances[row['id']]} for row in ledger.rows(db, 'SELECT * FROM accounts ORDER BY created_seq')]
-        rules = ledger.rows(db, 'SELECT * FROM rules ORDER BY priority DESC, id')
+        accounts = [{**row, 'balance': balances[row['id']]}
+                    for row in ledger.rows(db, 'SELECT * FROM accounts ORDER BY created_seq')]
+        rules = ledger.rule_catalog(db)
         budgets = ledger.rows(db, 'SELECT * FROM budgets ORDER BY created_seq')
         for budget in budgets:
             for field in ('category_ids','account_ids','divisions'):
@@ -195,7 +217,8 @@ def create_app(directory=None, idle_seconds=1800, hosts=None):
     @app.get('/api/defaults')
     @protected()
     def defaults(db):
-        return jsonify(ledger.defaults(db, request.args.get('direction','expense'), request.args.get('merchant',''), request.args.get('category_id')))
+        return jsonify(ledger.defaults(db, request.args.get('direction','expense'), request.args.get('merchant',''),
+                                       request.args.get('category_id'), account_id=request.args.get('account_id')))
 
     @app.get('/api/receipts')
     @protected()
@@ -284,7 +307,22 @@ def create_app(directory=None, idle_seconds=1800, hosts=None):
                    'rules': ledger.rule, 'budgets': analysis.budget}.get(kind)
         if handler is None:
             return jsonify(error='项目不存在'), 404
-        return jsonify(id=handler(db, object_body(), record_id))
+        saved = handler(db, object_body(), record_id)
+        if kind == 'rules':
+            return jsonify(id=saved, rules=ledger.rule_catalog(db))
+        return jsonify(id=saved)
+
+    @app.get('/api/catalog/rules')
+    @protected()
+    def rule_catalog(db):
+        return jsonify(rules=ledger.rule_catalog(db))
+
+    @app.delete('/api/catalog/rules/<record_id>')
+    @protected(write=True)
+    def delete_rule(db, record_id):
+        ledger.need(db, 'rules', record_id, '匹配规则')
+        ledger.save(db, 'rules', record_id, {'deleted': 1})
+        return jsonify(rules=ledger.rule_catalog(db))
 
     @app.post('/api/rules/replay')
     @protected(write=True)
@@ -323,15 +361,53 @@ def create_app(directory=None, idle_seconds=1800, hosts=None):
             meta['preview_id'] = token
         return jsonify(meta)
 
+    def require_preview(token):
+        cached = previews.get(token)
+        if not cached or cached[0] != vault.token or cached[1] != vault.version:
+            raise Invalid('账本已变化，请重新预览账单')
+        return cached[2], cached[3]
+
+    @app.get('/api/import/preview/<token>')
+    @protected()
+    def preview_rows(_db, token):
+        _, items = require_preview(token)
+        return jsonify(importing.preview_page(items, request.args.get('page', 1)))
+
+    @app.post('/api/import/preview/<token>/classification')
+    @protected()
+    def preview_classification(db, token):
+        _, items = require_preview(token)
+        data = object_body()
+        page = importing.preview_page(items, data.get('page', 1))
+        importing.edit_preview_classification(db, items, data)
+        return jsonify(importing.preview_page(items, page['page']))
+
+    @app.post('/api/import/preview/<token>/mapping')
+    @protected()
+    def preview_mapping(db, token):
+        meta, items = require_preview(token)
+        data = object_body()
+        page = importing.preview_page(items, data.get('page', 1))['page']
+        with vault.write():
+            changes, matched = importing.save_preview_mapping(db, meta['account_id'], items, data)
+        for record in matched:
+            record.update(changes)
+        previews[token] = (vault.token, vault.version, meta, items)
+        return jsonify(preview=importing.preview_page(items, page), rules=ledger.rule_catalog(db), updated=len(matched))
+
+    @app.put('/api/import/mappings/<account_id>')
+    @protected(write=True)
+    def account_import_mappings(db, account_id):
+        rules = importing.save_account_mappings(db, account_id, object_body().get('rules'))
+        return jsonify(rules=rules)
+
     @app.post('/api/import/commit')
     @protected()
     def commit(db):
         token = clean(object_body().get('preview_id'))
-        cached = previews.get(token)
-        if not cached or cached[0] != vault.token or cached[1] != vault.version:
-            raise Invalid('账本已变化，请重新预览账单')
+        meta, items = require_preview(token)
         with vault.write():
-            report = importing.commit(db, cached[2], cached[3])
+            report = importing.commit(db, meta, items)
         previews.pop(token, None)
         return jsonify(report)
 
@@ -339,14 +415,15 @@ def create_app(directory=None, idle_seconds=1800, hosts=None):
     @protected()
     def history(db):
         reports = [{**item, 'report': json.loads(item['report'])} for item in ledger.rows(db, 'SELECT * FROM import_batches ORDER BY created_seq DESC LIMIT 100')]
-        pending = [{**item, 'payload': json.loads(item['payload']), 'candidates': json.loads(item['candidates'])}
+        pending = [{**item, 'payload': json.loads(item['payload']),
+                    'candidates': list(importing.review_candidates(db, json.loads(item['candidates'])))}
                    for item in ledger.rows(db, 'SELECT * FROM import_pending WHERE resolution IS NULL ORDER BY created_seq')]
         stats = {}
         for item in ledger.rows(db, 'SELECT batch_id,resolution,count(*) AS n FROM import_pending GROUP BY batch_id,resolution'):
             stats.setdefault(item['batch_id'], {})[item['resolution'] or 'open'] = item['n']
         for report in reports:
             report['review'] = stats.get(report['id'], {})
-        return jsonify(reports=reports, pending=pending)
+        return jsonify(reports=reports, pending=pending, can_keep_imported=True)
 
     @app.post('/api/import/pending/<record_id>')
     @protected(write=True)

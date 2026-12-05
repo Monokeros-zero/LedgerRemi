@@ -3,18 +3,33 @@ import {UNASSIGNED_DIVISION} from './catalog.js';
 
 const colors = ['#2e7655','#78a875','#bc8e51','#69839c','#9d797e','#815f4f','#6d8f86','#899b55','#a7754c','#8575a2','#3f8793','#5e80aa'];
 const line = ([label, value]) => `<li><span>${esc(label)}</span><b class="money">${money(value)}</b></li>`;
+const pointLabel = point => point.label ?? point.month;
+const axisLabel = point => pointLabel(point).length === 10 ? pointLabel(point).slice(5) : pointLabel(point);
+const labelPositions = length => {
+  const count = Math.min(length, 5);
+  return Array.from({length:count}, (_, i) => count === 1 ? 0 : Math.round(i * (length - 1) / (count - 1)));
+};
 
 function bars(series, type, catalog, stacked) {
   const items = new Map(catalog.map((item, index) => [item.id, {...item, order:index, color:item.color || colors[index % colors.length]}]));
   const color = key => /^#[a-f\d]{6}$/i.test(items.get(key)?.color || '') ? items.get(key).color : colors[0];
   const order = key => items.get(key)?.order ?? items.size;
-  const values = series.map(item => stacked ? Object.entries(item[type]).filter(([,value]) => value > 0)
-    .sort(([left], [right]) => order(left) - order(right)) : [['', Math.max(0, item.amount)]]);
-  const maximum = Math.max(1,...values.map(items=>items.reduce((sum,[,v])=>sum+v,0)));
+  if (!series.length) return '<p class="muted">当前区间没有数据。</p>';
+  const values = series.map(item => stacked ? Object.entries(item[type]).filter(([,value]) => value !== 0)
+    .sort(([left], [right]) => order(left) - order(right)) : [['', item.amount]]);
+  const positive = Math.max(0, ...values.map(items => items.reduce((sum, [,v]) => sum + Math.max(0, v), 0)));
+  const negative = Math.max(0, ...values.map(items => items.reduce((sum, [,v]) => sum - Math.min(0, v), 0)));
+  const baseline = positive + negative ? positive / (positive + negative) * 100 : 100;
   const active = new Set(values.flatMap(entries => entries.map(([key]) => key)));
-  const bars = series.map((item,i) => `<div class="bar-column" title="${esc(item.month)} · ${money(item.amount)}"><div class="bar-track">${values[i].map(([key,amount])=>`<span style="height:${amount/maximum*100}%;background:${color(key)}" title="${esc(items.get(key)?.name || item.month)} ${money(amount)}"></span>`).join('')}</div><span>${esc(item.month.slice(5))}月</span></div>`).join('');
+  const segments = (item, entries, above) => entries.filter(([, amount]) => above ? amount > 0 : amount < 0)
+    .map(([key, amount]) => `<span style="height:${Math.abs(amount)/(above ? positive : negative)*100}%;background:${color(key)}" title="${esc(items.get(key)?.name || pointLabel(item))} ${money(amount)}"></span>`).join('');
+  const bars = series.map((item,i) => `<div class="bar-column" title="${esc(pointLabel(item))} · ${money(item.amount)}"><div style="height:100%">
+    <div class="bar-track" style="height:${baseline}%">${segments(item,values[i],true)}</div>
+    <div class="bar-track" style="height:${100-baseline}%;flex-direction:column;border:0">${segments(item,values[i],false)}</div></div></div>`).join('');
+  const ticks = labelPositions(series.length).map(index => `<span>${esc(axisLabel(series[index]))}</span>`).join('');
   const legend = catalog.filter(item => active.has(item.id)).map(item => `<span><i class="legend-color" style="--tone:${color(item.id)}"></i>${type === 'categories' ? iconMark(item.icon) : ''}${esc(item.name)}</span>`).join('');
-  return `<div class="chart-bars" role="img" aria-label="${esc(series.map(item=>`${item.month} ${money(item.amount)}`).join('，'))}">${bars}</div>${legend ? `<div class="chart-legend">${legend}</div>` : ''}`;
+  return `<div class="chart-bars" style="height:160px;gap:2px;grid-template-columns:repeat(${series.length},minmax(0,1fr))" role="img" aria-label="${esc(series.map(item=>`${pointLabel(item)} ${money(item.amount)}`).join('，'))}">${bars}</div>
+    <div class="chart-note" style="display:flex;justify-content:space-between">${ticks}</div>${legend ? `<div class="chart-legend">${legend}</div>` : ''}`;
 }
 
 function categoryBreakdown(report, data, drill) {
@@ -42,14 +57,7 @@ function categoryBreakdown(report, data, drill) {
   return `<div class="donut-layout"><div class="donut" style="background:conic-gradient(${segments.join(',')})" role="img" aria-label="分类支出占比"><b class="money" title="${money(total)}">${money(total)}</b></div><div class="breakdown">${rows}</div></div>`;
 }
 
-function heatmap(heat) {
-  const maximum = Math.max(1,...heat.map(item=>Math.max(0,item.amount)));
-  const offset = heat.length ? (new Date(`${heat[0].date}T00:00:00Z`).getUTCDay()+6)%7 : 0;
-  return `<div class="heat" aria-label="每天的净支出">${'<span class="blank" aria-hidden="true"></span>'.repeat(offset)}${heat.map(item=>`<span style="--intensity:${item.amount > 0 ? 18+item.amount/maximum*82 : 0}%" title="${esc(item.date)} · ${money(item.amount)}" aria-label="${esc(item.date)} ${money(item.amount)}"></span>`).join('')}</div>
-    <p class="chart-note">${heat.length ? `${esc(heat[0].date)} 至 ${esc(heat.at(-1).date)} · 每列一周，从周一开始` : '当前没有数据。'}</p>`;
-}
-
-export function charts({report,data,categoryDrill,trendStack,budgetCard,panel,filters}) {
+export function charts({report,data,categoryDrill,trendStack,budgetCard,panel,balanceAccount}) {
   const roots = data.categories.filter(row => !row.parent_id);
   const divisions = [...data.division_catalog, {id:UNASSIGNED_DIVISION,name:'未划分',color:'#829087'}];
   const delta = (value, baseline) => baseline > 0 ? `${((value / baseline - 1) * 100).toFixed(1)}%` : '—';
@@ -57,18 +65,18 @@ export function charts({report,data,categoryDrill,trendStack,budgetCard,panel,fi
   const toggle = `<button class="secondary" data-action="trend-stack" aria-pressed="${trendStack}">${trendStack?'分类堆叠':'合计趋势'}</button>`;
   const drill = categoryDrill ? `<button class="secondary" data-action="category-drill">全部分类</button>` : '';
   const current = data.categories.find(item => item.id === categoryDrill);
-  const accountNames = data.accounts.filter(item=>!filters.account_id || item.id === filters.account_id);
-  const legend = `<div class="chart-legend">${accountNames.map((item,i)=>`<span><i class="legend-color" style="--tone:${colors[i%colors.length]}"></i>${esc(item.name)}</span>`).join('')}</div>`;
-  return `<div class="chart-grid">
-    ${panel('月度净支出趋势',bars(report.series,'categories',roots,trendStack),toggle)}
+  const scope = data.accounts.find(item => item.id === balanceAccount)?.name ?? '全部账户总余额';
+  const grain = {day:'按日', month:'按月', year:'按年'}[report.trend_grain] ?? '按月';
+  const budgets = report.budgets.map(item => `${budgetCard(item)}<button class="secondary" data-action="edit-budget" data-id="${esc(item.id)}">编辑</button>`).join('');
+  const management = '<div class="actions"><button class="secondary" data-action="all-budgets">全部预算</button><button class="primary" data-action="new-budget">新建预算包</button></div>';
+  return `<div class="chart-grid" style="align-items:start"><div class="stack">
+    ${panel('净支出趋势',`<p class="muted small">${grain}</p>${bars(report.series,'categories',roots,trendStack)}`,toggle)}
     ${panel(current ? `${iconMark(current.icon)} ${esc(current.name)} · 子类` : '分类占比',categoryBreakdown(report,data,categoryDrill),drill)}
     ${panel('划分结构',bars(report.series,'divisions',divisions,true))}
-    ${panel('预算包进度',report.budgets.length ? `<div class="stack-sm">${report.budgets.map(item=>budgetCard(item)).join('')}</div>` : '<div class="empty"><p>当前没有预算包进度。</p></div>')}
-    ${panel('日历热力图',heatmap(report.heat))}
-    ${panel('账户余额走势',`<canvas class="line-chart" data-chart="balance" aria-label="账户近 12 个月余额走势"></canvas>${legend}`)}
+    ${panel('账户余额走势',`<p class="muted small">${esc(scope)} · ${grain}</p><canvas class="line-chart" data-chart="balance" aria-label="区间内余额走势"></canvas>`)}
     ${panel('累计净支出',`<canvas class="line-chart" data-chart="cumulative" aria-label="区间内累计净支出走势"></canvas><p class="chart-note">日均 ${money(report.daily_average)} · 环比 ${delta(report.expense,report.prior_period)} · 同比 ${delta(report.expense,report.prior_year)}</p>`)}
     ${panel('商户排行',merchants ? `<ol class="ranking">${merchants}</ol>` : '<p class="muted small">当前区间没有商户支出。</p>')}
-  </div>`;
+    </div>${panel('预算管理',budgets ? `<div class="stack-sm">${budgets}</div>` : '<div class="empty"><p>当前没有预算进度。</p></div>', management)}</div>`;
 }
 
 function plot(canvas, labels, series, labelIndices) {

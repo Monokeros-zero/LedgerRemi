@@ -240,6 +240,53 @@ def roll_budget(db, item, records, catalog, anchor, mode):
             'forecast': forecast, 'category_spending': ranking('category_id'), 'division_spending': ranking('division')}
 
 
+def trend_intervals(start, stop):
+    days = (stop - start).days
+    grain = 'year' if days >= 1000 else 'month' if days >= 60 else 'day'
+    intervals = []
+    first = start
+    while first < stop:
+        if grain == 'year':
+            end, label = first.replace(year=first.year + 1, month=1, day=1), str(first.year)
+        elif grain == 'month':
+            end, label = add_months(first.replace(day=1), 1), first.strftime('%Y-%m')
+        else:
+            end, label = first + timedelta(days=1), first.isoformat()
+        end = min(end, stop)
+        intervals.append((first, end, label))
+        first = end
+    return grain, intervals
+
+
+def chart_series(db, intervals, expense, balance_records, cats, mode, *, adaptive):
+    result = []
+    events = iter(sorted(cash_events(balance_records)))
+    event = next(events, None)
+    balances = starting_balances(db)
+    for first, end, label in intervals:
+        by_division, by_category = defaultdict(int), defaultdict(int)
+        for row in expense:
+            amount = scope_value(row, first, end, mode)
+            if amount:
+                by_division[row['division'] or UNASSIGNED_DIVISION] += amount
+                target = cats.get(row['category_id'], {})
+                by_category[target.get('parent_id') or row['category_id']] += amount
+        cutoff = midnight(end)
+        while event and event[0] < cutoff:
+            _, account_id, amount = event
+            balances[account_id] += amount
+            event = next(events, None)
+        point = {'amount': sum(by_division.values()), 'divisions': dict(by_division),
+                 'categories': dict(by_category), 'balances': dict(balances)}
+        if adaptive:
+            point.update(label=label, start=first.isoformat(), end=(end - timedelta(days=1)).isoformat(),
+                         balance_total=sum(balances.values()))
+        else:
+            point['month'] = label
+        result.append(point)
+    return result
+
+
 def overview(db, query):
     anchor = parse_day(query['anchor']) if query.get('anchor') else today()
     start, stop = period(query.get('view', 'month'), anchor, query.get('start'), query.get('end'))
@@ -259,27 +306,15 @@ def overview(db, query):
             division_totals[row['division'] or UNASSIGNED_DIVISION] += amount
             if row['merchant']:
                 merchants[row['merchant']] += amount
-    series = []
-    current_month = visible_anchor.replace(day=1)
-    balance_events = sorted(cash_events(scoped))
-    balances = starting_balances(db)
-    event_index = 0
-    for delta in range(-11, 1):
-        first = add_months(current_month, delta)
-        end = add_months(first, 1)
-        by_division, by_category = defaultdict(int), defaultdict(int)
-        for row in expense:
-            amount = scope_value(row, first, end, mode)
-            if amount:
-                by_division[row['division'] or UNASSIGNED_DIVISION] += amount
-                target = cats.get(row['category_id'], {})
-                by_category[target.get('parent_id') or row['category_id']] += amount
-        while event_index < len(balance_events) and balance_events[event_index][0] < midnight(end):
-            _, account_id, amount = balance_events[event_index]
-            balances[account_id] += amount
-            event_index += 1
-        series.append({'month': first.strftime('%Y-%m'), 'amount': sum(by_division.values()), 'divisions': dict(by_division),
-                       'categories': dict(by_category), 'balances': dict(balances)})
+    adaptive = query.get('charts') == 'adaptive'
+    if adaptive:
+        grain, intervals = trend_intervals(start, stop)
+    else:
+        grain = 'month'
+        current_month = visible_anchor.replace(day=1)
+        months = (add_months(current_month, delta) for delta in range(-11, 1))
+        intervals = [(first, add_months(first, 1), first.strftime('%Y-%m')) for first in months]
+    series = chart_series(db, intervals, expense, records if adaptive else scoped, cats, mode, adaptive=adaptive)
     heat = heatmap(expense, max(start, stop - timedelta(days=366)), stop, mode) if query.get('charts') == '1' else []
     packs = [report for item in rows(db, 'SELECT * FROM budgets WHERE enabled=1 ORDER BY created_seq')
              if (report := roll_budget(db, item, scoped, cats, visible_anchor, mode)) is not None]
@@ -301,7 +336,8 @@ def overview(db, query):
     return {
         'range': [start.isoformat(), (stop - timedelta(days=1)).isoformat()], 'expense': spent, 'income': income,
         'self_paid': sum(scope_value(row, start, stop, mode, self_paid=True) for row in expense),
-        'category_totals': dict(category_totals), 'division_totals': dict(division_totals), 'series': series, 'heat': heat,
+        'category_totals': dict(category_totals), 'division_totals': dict(division_totals), 'series': series,
+        'trend_grain': grain, 'heat': heat,
         'merchants': sorted(merchants.items(), key=lambda item: -item[1])[:10], 'budgets': packs, 'transactions': tx,
         'transaction_count': transaction_count,
         'prior_period': sum(scope_value(row, previous_start, start, mode) for row in expense),

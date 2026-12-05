@@ -72,17 +72,19 @@ SEEDS = (
     ('数码', '溢价', '手机 电脑 配件'), ('旅行', '溢价', '住宿 景点'),
     ('服务', '溢价', '大额服务'), ('烟酒', '溢价', '烟酒茶'), ('其他支出', '基本', '未分类'),
 )
+RULE_IMPORT_FIELDS = ('original_category', 'original_direction', 'original_division', 'match_direction')
 
 
 def migrate(db):
     version = db.execute('PRAGMA user_version').fetchone()[0]
     if version == SCHEMA_VERSION:
         return False
-    if version not in (1, 2, 3):
+    if version not in (1, 2, 3, 4, 5, 6):
         raise Invalid('数据库版本不受此版本支持')
     if version == 1:
         migrate_catalog_icons(db)
-    for target_version, name in ((3, '003_independent_divisions.sql'), (4, '004_import_sources.sql')):
+    for target_version, name in ((3, '003_independent_divisions.sql'), (4, '004_import_sources.sql'),
+                                 (5, '005_account_import_mappings.sql')):
         if version >= target_version:
             continue
         script = Path(__file__).with_name('migrations').joinpath(name).read_text(encoding='utf-8')
@@ -91,7 +93,39 @@ def migrate(db):
         except BaseException:
             db.rollback()
             raise
+    if version < 6:
+        migrate_unified_rules(db)
+    migrate_import_identities(db)
     return True
+
+
+def migrate_import_identities(db):
+    from .importing import backfill_import_identities
+
+    script = Path(__file__).with_name('migrations').joinpath('007_import_identities.sql').read_text(encoding='utf-8')
+    try:
+        db.executescript('BEGIN IMMEDIATE;\n' + script)
+        backfill_import_identities(db)
+        db.execute('PRAGMA user_version = 7')
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def migrate_unified_rules(db):
+    script = Path(__file__).with_name('migrations').joinpath('006_unified_rules.sql').read_text(encoding='utf-8')
+    try:
+        db.executescript('BEGIN IMMEDIATE;\n' + script)
+        for account in rows(db, "SELECT id,import_mappings FROM accounts WHERE import_mappings<>'[]'"):
+            for data in json.loads(account['import_mappings']):
+                rule(db, legacy_import_rule(account['id'], data))
+        db.execute('ALTER TABLE accounts DROP COLUMN import_mappings')
+        db.execute('PRAGMA user_version = 6')
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
 
 
 def migrate_catalog_icons(db):
@@ -195,8 +229,8 @@ def division(db, data, record_id=None):
 def rule(db, data, record_id=None):
     if record_id:
         need(db, 'rules', record_id, '商户规则')
-    pattern = required(data.get('pattern'), '匹配条件', 150)
-    mode = choice(data.get('mode'), ('contains', 'regex'), '匹配方式')
+    pattern = clean(data.get('pattern'), 250)
+    mode = choice(data.get('mode', 'contains'), ('contains', 'regex', 'exact'), '匹配方式')
     if mode == 'regex':
         try:
             re.compile(pattern)
@@ -204,48 +238,106 @@ def rule(db, data, record_id=None):
             raise Invalid('正则表达式格式无效') from None
     target = data.get('category_id') or None
     division = data.get('division') or None
+    clear_division = bool(data.get('clear_division'))
+    account_id = data.get('account_id') or None
+    if account_id:
+        account_id = need(db, 'accounts', clean(account_id), '账户')['id']
+    conditions = data.get('import_conditions', {})
+    if not isinstance(conditions, dict) or any(key not in RULE_IMPORT_FIELDS or not isinstance(value, str)
+                                               for key, value in conditions.items()):
+        raise Invalid('账单匹配条件无效')
+    conditions = {key: required(value, '原始字段') for key, value in conditions.items()}
+    if not pattern and not any(key != 'match_direction' for key in conditions):
+        raise Invalid('请输入商户条件或至少一个账单原始字段')
+    scoped_direction = conditions.get('match_direction')
+    if scoped_direction is not None:
+        choice(scoped_direction, ('expense', 'income'), '匹配方向')
+    import_direction = data.get('import_direction') or None
+    if import_direction is not None:
+        choice(import_direction, ('expense', 'income', 'excluded'), '导入收支类型')
+    if scoped_direction and import_direction:
+        raise Invalid('按当前收支方向匹配的规则只可设置分类或划分')
+    import_only = bool(conditions or import_direction or data.get('import_only'))
     months = data.get('months')
     months = number(months) if months not in ('', None) else None
     if target:
-        need(db, 'categories', target, '分类')
+        category = need(db, 'categories', clean(target), '分类')
+        expected = scoped_direction or import_direction
+        if expected in ('expense', 'income') and category['direction'] != expected:
+            raise Invalid('匹配分类与收支类型不一致')
+        target = category['id']
     if division:
         division_id(db, division)
-    if not target and not division and months is None:
+    if clear_division and division:
+        raise Invalid('请选择设置或清空划分')
+    if not target and not division and not clear_division and months is None and not import_direction:
         raise Invalid('规则至少需要一个修改项')
     return save(db, 'rules', record_id or new_id(), {
         'pattern': pattern, 'mode': mode, 'priority': number(data.get('priority', 0), 0, 9999),
         'category_id': target, 'division': division, 'months': months,
+        'account_id': account_id, 'import_conditions': json_text(conditions), 'import_direction': import_direction,
+        'clear_division': int(clear_division), 'import_only': int(import_only),
     })
 
 
-def match_rule(db, merchant, direction):
+def legacy_import_rule(account_id, data):
+    fields = (*RULE_IMPORT_FIELDS, 'original_merchant')
+    if any(key in data and not isinstance(data[key], str) for key in fields):
+        raise Invalid('账单匹配条件无效')
+    conditions = {key: clean(data[key]) for key in RULE_IMPORT_FIELDS if clean(data.get(key))}
+    return {
+        'account_id': account_id, 'pattern': clean(data.get('original_merchant')), 'mode': 'exact',
+        'import_conditions': conditions,
+        'import_direction': data.get('direction'), 'category_id': data.get('category_id'),
+        'division': data.get('division'), 'clear_division': 'division' in data and data['division'] is None,
+        'import_only': True,
+    }
+
+
+def rule_catalog(db):
+    return [{**item, 'import_conditions': json.loads(item['import_conditions'])}
+            for item in rows(db, 'SELECT * FROM rules WHERE deleted=0 ORDER BY priority DESC, id')]
+
+
+def merchant_matches(item, merchant):
+    if not item['pattern']:
+        return True
+    if item['mode'] == 'contains':
+        return item['pattern'].casefold() in merchant.casefold()
+    if item['mode'] == 'exact':
+        return item['pattern'].casefold() == merchant.casefold()
+    return re.search(item['pattern'], merchant, re.IGNORECASE) is not None
+
+
+def match_rule(db, merchant, direction, account_id):
     if not merchant or direction == 'transfer':
         return None
     for item in rows(db, '''SELECT r.* FROM rules r LEFT JOIN categories c ON c.id=r.category_id
-                            WHERE c.id IS NULL OR c.direction=? ORDER BY r.priority DESC,r.id''', (direction,)):
-        if item['mode'] == 'contains':
-            matched = item['pattern'].casefold() in merchant.casefold()
-        else:
-            matched = re.search(item['pattern'], merchant, re.IGNORECASE) is not None
-        if matched:
+                            WHERE r.deleted=0 AND r.pattern<>'' AND r.import_only=0 AND (c.id IS NULL OR c.direction=?)
+                              AND (r.account_id IS NULL OR r.account_id=?)
+                            ORDER BY r.account_id IS NULL,r.priority DESC,r.id''', (direction, account_id)):
+        if merchant_matches(item, merchant):
             return item
     return None
 
 
-def defaults(db, direction, merchant='', category_id=None, fallback_category=None):
+def defaults(db, direction, merchant='', category_id=None, fallback_category=None, account_id=None):
     choice(direction, ('expense', 'income', 'transfer'), '方向')
     merchant = clean(merchant)
-    matched = match_rule(db, merchant, direction)
+    if not account_id:
+        account_row = one(db, '''SELECT account_id FROM transactions WHERE platform='manual' AND deleted=0
+                                  AND merged_into IS NULL AND adjustment=0 AND coalesce(transfer_side,-1)=-1
+                                  ORDER BY created_seq DESC LIMIT 1''')
+        account_id = account_row['account_id'] if account_row else 'account-0'
+    matched = match_rule(db, merchant, direction, account_id)
     target = category_id or (matched and matched['category_id']) or fallback_category
     if not target and direction != 'transfer':
         target = 'category-income-4' if direction == 'income' else 'category-expense-15-0'
     selected = get(db, 'categories', target) if target else None
-    account_row = one(db, '''SELECT account_id FROM transactions WHERE platform='manual' AND deleted=0
-                              AND merged_into IS NULL AND adjustment=0 AND coalesce(transfer_side,-1)=-1
-                              ORDER BY created_seq DESC LIMIT 1''')
     return {
-        'account_id': account_row['account_id'] if account_row else 'account-0', 'category_id': target,
-        'division': (matched and matched['division']) or (selected and selected['default_division']),
+        'account_id': account_id, 'category_id': target,
+        'division': None if matched and matched['clear_division']
+        else (matched and matched['division']) or (selected and selected['default_division']),
         'months': (matched['months'] if matched and matched['months'] is not None else (selected and selected['months'])) or 0,
     }
 
@@ -264,7 +356,7 @@ def transaction(db, data, record_id=None, provenance=None):
     if direction == 'transfer' and status != 'actual':
         raise Invalid('转账须为真实交易')
     merchant = clean(data.get('merchant'))
-    preset = defaults(db, direction, merchant, data.get('category_id'))
+    preset = defaults(db, direction, merchant, data.get('category_id'), account_id=data.get('account_id'))
     target = preset['category_id'] if direction != 'transfer' else None
     if target and need(db, 'categories', target, '分类')['direction'] != direction:
         raise Invalid('分类方向与交易不一致')
@@ -388,10 +480,12 @@ def replay_rules(db):
     changes = []
     for record in rows(db, '''SELECT * FROM transactions WHERE deleted=0 AND merged_into IS NULL
                              AND adjustment=0 AND disposal_for IS NULL AND direction<>'transfer' '''):
-        matched = match_rule(db, record['merchant'], record['direction'])
+        matched = match_rule(db, record['merchant'], record['direction'], record['account_id'])
         if not matched:
             continue
         fields = {key: matched[key] for key in ('category_id', 'division') if matched[key] and matched[key] != record[key]}
+        if matched['clear_division'] and record['division'] is not None:
+            fields['division'] = None
         amort = get(db, 'amortizations', record['id'])
         months = matched['months']
         if months is not None and record['direction'] == 'expense' and record['status'] != 'excluded' and not (amort and amort['ended_month']):
