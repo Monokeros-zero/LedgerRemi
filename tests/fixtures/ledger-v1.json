@@ -1,0 +1,9 @@
+{
+  "operations": [
+    {"ref":"purchase","path":"/transactions","body":{"direction":"expense","amount":"10.01","occurred_at":"2025-01-31T21:00:00","account_id":"account-0","category_id":"category-expense-1","division":"提升","merchant":"fixture","months":3}},
+    {"ref":"refund","path":"/transactions/{purchase}/refund","body":{"amount":"1.00","occurred_at":"2025-02-04T18:00:00"}},
+    {"ref":"transfer","path":"/transactions","body":{"direction":"transfer","amount":"25.00","occurred_at":"2025-01-31T22:00:00","account_id":"account-0","destination_id":"account-2"}}
+  ],
+  "expect": [{"month":"2025-01-01","net_expense":299},{"month":"2025-02-01","net_expense":300},{"month":"2025-03-01","net_expense":302}],
+  "balances": {"account-0":-3401,"account-2":2500}
+}

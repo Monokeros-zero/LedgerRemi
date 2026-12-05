@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>知余 Remi · 个人账本</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <div id="auth" class="auth-layout" hidden>
+    <div class="auth-brand">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">R</span><span>知余</span></div>
+      <div class="auth-illustration" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <p>本地个人账本</p>
+    </div>
+    <main class="auth-main">
+      <form id="auth-form" class="auth-form">
+        <div class="eyebrow">个人账本</div>
+        <h1 id="auth-title">解锁账本</h1>
+        <p id="auth-description" class="muted"></p>
+        <label>账号<input name="username" required maxlength="64" autocomplete="username" placeholder="输入账号"></label>
+        <label>账本口令<input name="password" type="password" required maxlength="128" placeholder="输入账本口令"></label>
+        <p class="form-error" id="auth-error" role="alert" hidden></p>
+        <button class="primary" id="auth-submit" type="submit">解锁账本</button>
+      </form>
+    </main>
+  </div>
+
+  <div id="shell" class="layout" hidden>
+    <aside class="sidebar" aria-label="主要导航">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">R</span><span>知余</span></div>
+      <nav id="nav">
+        <button data-page="overview"><span aria-hidden="true">▦</span>总览</button>
+        <button data-page="transactions"><span aria-hidden="true">≡</span>交易</button>
+        <button data-page="imports"><span aria-hidden="true">⇥</span>导入账单 <b id="pending-nav" hidden></b></button>
+        <button data-page="budgets"><span aria-hidden="true">◫</span>预算包</button>
+        <button data-page="catalog"><span aria-hidden="true">◇</span>账本设置</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="local-status"><i></i>本地账本</div>
+        <button id="logout" class="sidebar-action"><span aria-hidden="true">◌</span>锁定账本</button>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <span id="breadcrumb">个人账本</span>
+        <div class="header-actions"><button id="theme" class="icon-button" aria-label="切换深色模式" title="切换深色模式">◐</button><span id="avatar" class="avatar" aria-label="当前账号"></span></div>
+      </header>
+      <p id="catalog-update" class="notice app-notice" role="status" hidden>当前运行的是旧版服务。重启知余并重新解锁后，即可配置分类图标和划分。</p>
+      <div id="content" class="content" aria-live="polite"></div>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript>请启用 JavaScript 以使用知余。</noscript>
+</body>
+</html>
